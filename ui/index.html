@@ -13,11 +13,22 @@
       <div id="srv-info" class="sub">启动中…</div>
     </div>
 
+    <div class="src-tabs">
+      <button class="src-tab active" data-src="all">全部</button>
+      <button class="src-tab" data-src="local">💻 本机 <span id="cnt-local" class="badge">0</span></button>
+      <button class="src-tab" data-src="huawei-cloud">☁ 华为云 <span id="cnt-cloud" class="badge">0</span></button>
+    </div>
+
     <div class="tabs">
       <button id="tab-notes" class="tab active">笔记 <span id="cnt-notes" class="badge">0</span></button>
       <button id="tab-groups" class="tab">分组</button>
       <button id="tab-history" class="tab">历史</button>
       <button id="tab-trash" class="tab">回收站 <span id="cnt-trash" class="badge">0</span></button>
+      <button id="tab-about" class="tab">关于</button>
+    </div>
+    <div id="cloud-tip" class="cloud-tip hidden">
+      ☁ 云端内容仅下行；本机删除/上传不回写华为云。
+      <button id="cloud-tip-link" class="link">去官网核对 →</button>
     </div>
     <div id="batch-bar" class="batch-bar hidden">
       <button id="btn-batch" class="ghost">☑ 多选</button>
@@ -31,7 +42,14 @@
         <button id="btn-new-text">📝 新建文字</button>
         <button id="btn-new-ink">✍️ 新建手写</button>
       </div>
+      <div class="row2">
+        <button id="btn-new-image">🖼️ 图片笔记</button>
+        <button id="btn-new-audio">🎙️ 语音笔记</button>
+      </div>
+      <input id="file-image" type="file" accept="image/*" class="hidden">
+      <input id="file-audio" type="file" accept="audio/*" class="hidden">
       <button id="btn-purge-all" class="danger hidden">清空回收站</button>
+      <button id="btn-huawei" class="ghost">☁️ 华为备忘录同步</button>
       <button id="btn-open-dir" class="ghost">📁 打开笔记目录</button>
       <button id="btn-firewall" class="ghost">🛡️ 防火墙放行</button>
       <div class="sync-row">
@@ -56,7 +74,8 @@
       <div id="ed-pages" class="page-bar"></div>
       <textarea id="ed-content" placeholder="开始记录…"></textarea>
       <div class="ed-bar">
-        <button id="ed-save">保存</button>
+        <button id="ed-save" class="primary">💾 保存</button>
+        <span id="ed-dirty" class="dirty"></span>
         <span id="ed-tip">已保存到本机；手机端回到 App 会自动接收</span>
       </div>
     </div>
@@ -72,12 +91,83 @@
         <span id="ink-page" class="page-ind">1 / 1</span>
         <button data-act="next">下页 ›</button>
         <button data-act="add">＋ 加页</button>
+        <button data-act="save" class="primary">💾 保存</button>
         <span class="spacer"></span>
         <button data-act="undo">↩ 撤销</button>
         <button data-act="erase-all">🗑 清空本页</button>
         <button data-act="fit">⤢ 适应画面</button>
         <span class="tip">鼠标 / 数位笔书写</span>
       </div>
+    </div>
+
+    <div id="mediaview" class="hidden">
+      <input id="mv-title" placeholder="标题" maxlength="80">
+      <div id="mv-meta"></div>
+      <div id="mv-stage" class="media-stage"></div>
+      <div id="mv-link" class="link-bar hidden"></div>
+      <textarea id="mv-caption" placeholder="附言（可选）"></textarea>
+      <div class="ed-bar">
+        <button id="mv-save" class="primary">💾 保存</button>
+        <button id="mv-replace" class="ghost">替换媒体</button>
+        <span id="mv-dirty" class="dirty"></span>
+        <span id="mv-tip">已保存到本机；手机端回到 App 会自动接收</span>
+      </div>
+    </div>
+
+    <div id="huaweiview" class="hidden">
+      <div class="hw-head">华为云空间备忘录同步 <span class="sub">仅本机 · 下行同步</span></div>
+      <div class="hw-card">
+        <div class="hw-step">1. 登录华为官方云空间</div>
+        <p class="hw-note">点击后拉起系统 Edge 独立配置打开华为官方页面，登录与验证码全部在官网完成；本程序不接收账号密码、不调用私有登录接口。登录成功后请保持该窗口打开，再手动点击「立即同步华为云备忘录」，同步完成后即可关闭窗口（提前关闭会使会话失效）。首次需登录一次，勾选「记住登录」可在本机加密保存凭据。</p>
+        <label class="hw-check"><input id="hw-remember" type="checkbox" checked> 记住登录（本机 DPAPI 加密保存）</label>
+        <div class="hw-btns">
+          <button id="hw-open-login" class="primary">🌐 打开 cloud.huawei.com 官方登录</button>
+          <button id="hw-verify" class="ghost">🔍 官网核对备忘录</button>
+          <button id="hw-clear" class="danger">清除登录</button>
+        </div>
+      </div>
+      <div class="hw-card">
+        <div class="hw-step">2. 下行同步到云记事</div>
+        <p class="hw-note">只把华为云备忘录写入本机笔记目录（变化项增量拉取），手机端通过局域网 8787 自动接收。凭据仅用于 cloud.huawei.com，绝不上传第三方或写入日志；本地删除不回写云端。同步会按来源区分：☁ 华为云（云端已删除则本机一并清理）与 💻 本机自建（始终保留，不受云端删除影响）。</p>
+        <button id="hw-sync" class="primary">⬇ 立即同步华为云备忘录</button>
+      </div>
+      <div id="hw-status" class="hw-status">尚未检查凭据</div>
+    </div>
+
+    <div id="aboutview" class="hidden">
+      <div class="about-head">关于云记事 <span class="sub">本机与华为云备忘录的私人笔记工具</span></div>
+      <div class="about-brand">云记事 <span id="about-ver">v1.8.8</span></div>
+      <div class="about-card">
+        <div class="hw-step">功能一览</div>
+        <p class="hw-note">📝 文字笔记：多页记录，显式保存，未改动不重复落盘<br>
+          ✍️ 手写笔记：矢量笔迹原样保存，多页浏览与缩放<br>
+          🖼️ 图片笔记：保存原图与附言，链接类备忘可直达原文<br>
+          🎙️ 语音笔记：紧凑播放器（播放 / 暂停 / 进度拖动 / 时长）<br>
+          📷 识图取字：端侧识别图片文字（手机端），可存为笔记<br>
+          📁 分组与筛选：按「全部 / 💻 本机 / ☁ 华为云」分栏，长按或「⋯」管理与移动分组<br>
+          🕘 历史与回收站：记录新建、修改、移动、删除，支持恢复与彻底删除</p>
+      </div>
+      <div class="about-card">
+        <div class="hw-step">来源分区与云端内容</div>
+        <p class="hw-note">列表每条都标注「💻 本机」或「☁ 华为云」，来源由不可变字段 source 区分，与最后编辑设备无关。<br>
+          「分组」视图里的「未分组」默认折叠 ☁ 华为云内容，优先展示本机笔记；点「☁ 华为云未分组内容」即可展开 / 收起。<br>
+          ☁ 华为云内容由电脑端从华为云空间只读下行：云端已删除的条目会同步清理本机副本；💻 本机自建内容始终保留，不受云端删除影响。<br>
+          本机删除与上传均不回写华为云；涉及云端原件的变更，请点「🌐 官网核对」前往 cloud.huawei.com 操作。</p>
+      </div>
+      <div class="about-card">
+        <div class="hw-step">同步与隐私</div>
+        <p class="hw-note">手机与电脑在同一 WiFi 下通过局域网 8787 双向同步（mDNS 自动发现，也可手动填写电脑 IP）；登录同一华为账号的设备间可分布式实时同步。<br>
+          华为云登录只在系统 Edge 的独立配置里打开官方网址完成，会话凭据用 Windows DPAPI 仅加密保存在本机；笔记正文、图片、语音与凭据不收集、不上传第三方，不写入日志。<br>
+          版本 1.8.8 · 配套鸿蒙端 v1.3.6 · 2026-12-27</p>
+      </div>
+    </div>
+
+    <div id="rec-bar" class="rec-bar hidden">
+      <span class="rec-dot"></span>
+      <span id="rec-time">00:00</span>
+      <span class="rec-label">正在录音…</span>
+      <button id="rec-stop" class="danger">■ 停止并保存</button>
+      <button id="rec-cancel" class="ghost">取消</button>
     </div>
   </main>
 </div>
@@ -90,6 +180,7 @@
     <div id="mo-msg" class="mo-msg"></div>
     <input id="mo-input" class="hidden" maxlength="80">
     <div class="mo-btns">
+      <button id="mo-verify" class="ghost hidden">🌐 去华为云核对</button>
       <button id="mo-cancel" class="ghost">取消</button>
       <button id="mo-ok" class="primary">确定</button>
     </div>

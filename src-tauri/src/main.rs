@@ -2,13 +2,17 @@
 // 调试版仍保留控制台，方便看日志。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cred;
+mod browser_login;
+mod hwcloud;
+
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxPath, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -33,7 +37,7 @@ struct AppStateShared(Arc<AppState>);
 
 // ---------------- 文件名与墓碑 ----------------
 
-fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 200
         && !name.contains("..")
@@ -43,6 +47,22 @@ fn safe_name(name: &str) -> bool {
 
 fn tomb_path(dir: &Path) -> PathBuf {
     dir.join("_tombstones.json")
+}
+
+/// 区分笔记来源：huawei-cloud（华为云下行）与 local（Win/手机端在云记事中自建）。
+/// 新数据看 source，旧数据按 deviceId 兼容推断。
+pub(crate) fn note_source(note: &serde_json::Value) -> &'static str {
+    match note.get("source").and_then(|x| x.as_str()) {
+        Some("huawei-cloud") => "huawei-cloud",
+        Some("local") => "local",
+        _ => {
+            if note.get("deviceId").and_then(|x| x.as_str()) == Some("huawei-cloud") {
+                "huawei-cloud"
+            } else {
+                "local"
+            }
+        }
+    }
 }
 
 /// 墓碑：记录被“彻底删除”的笔记 id，供鸿蒙端拉取后删本地副本
@@ -70,7 +90,7 @@ fn write_tombs(dir: &Path, ids: &[String]) {
     let _ = std::fs::write(tomb_path(dir), v.to_string());
 }
 
-fn add_tomb(dir: &Path, id: &str) {
+pub(crate) fn add_tomb(dir: &Path, id: &str) {
     let mut ids = read_tombs(dir);
     if !ids.iter().any(|x| x == id) {
         ids.push(id.to_string());
@@ -134,6 +154,34 @@ async fn put_file(
         }
     }
 
+    // 统一标注来源（huawei-cloud / local）：来源是不可变身份属性，
+    // 手机端编辑后 deviceId 会变成 ohos-*，因此新数据缺 source 时继承旧文件的来源，
+    // 保证云端删除只会作用到明确来自华为云的笔记。
+    let body = if name.ends_with(".json") {
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(mut v) => {
+                let old_source = std::fs::read(dir.join(&name))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .map(|o| note_source(&o).to_string());
+                let src: &str = if v.get("source").and_then(|x| x.as_str()).is_some() {
+                    note_source(&v)
+                } else if let Some(old) = old_source.as_deref() {
+                    old
+                } else {
+                    note_source(&v)
+                };
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("source".to_string(), serde_json::json!(src));
+                }
+                serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec())
+            }
+            Err(_) => body.to_vec(),
+        }
+    } else {
+        body.to_vec()
+    };
+
     // 先写临时文件再 rename，避免对端读到半个文件
     let tmp = dir.join(format!(".{}.part", name));
     if std::fs::write(&tmp, &body).is_err() {
@@ -161,7 +209,37 @@ async fn get_file(State(st): State<AppStateShared>, AxPath(name): AxPath<String>
     }
 }
 
-/// 彻底删除：删 .json 与其配套 .ink，并写入墓碑
+/// 图片/语音笔记可能用到的媒体扩展名（彻底删除时一并清理）
+const MEDIA_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "webp", "bmp",
+    "webm", "m4a", "wav", "mp3", "ogg", "aac",
+];
+
+/// 删除一条笔记的配套文件：.ink、JSON 中记录的 mediaPath，以及兜底扫描常见媒体扩展名
+pub(crate) fn remove_note_companions(dir: &Path, stem: &str, note_bytes: Option<&[u8]>) {
+    let _ = std::fs::remove_file(dir.join(format!("{}.ink", stem)));
+    let mut media_name = String::new();
+    if let Some(bytes) = note_bytes {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            if let Some(mp) = v.get("mediaPath").and_then(|x| x.as_str()) {
+                if safe_name(mp) && mp != format!("{}.json", stem) {
+                    media_name = mp.to_string();
+                }
+            }
+        }
+    }
+    if !media_name.is_empty() {
+        let _ = std::fs::remove_file(dir.join(&media_name));
+    }
+    for ext in MEDIA_EXTS {
+        let p = dir.join(format!("{}.{}", stem, ext));
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// 彻底删除：删 .json 与其配套 .ink / 媒体文件，并写入墓碑
 async fn delete_file(State(st): State<AppStateShared>, AxPath(name): AxPath<String>) -> Response {
     if !safe_name(&name) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -171,8 +249,9 @@ async fn delete_file(State(st): State<AppStateShared>, AxPath(name): AxPath<Stri
         .rsplit_once('.')
         .map(|(a, _)| a.to_string())
         .unwrap_or_else(|| name.clone());
+    let bytes = std::fs::read(dir.join(&name)).ok();
     let _ = std::fs::remove_file(dir.join(&name));
-    let _ = std::fs::remove_file(dir.join(format!("{}.ink", stem)));
+    remove_note_companions(&dir, &stem, bytes.as_deref());
     add_tomb(&dir, &stem);
     StatusCode::NO_CONTENT.into_response()
 }
@@ -338,9 +417,14 @@ pub fn start_file_server(
                     get(get_file).put(put_file).delete(delete_file),
                 )
                 .with_state(state)
+                // 图片/语音附件可能达数 MB，放宽 axum 默认 2MB 请求体限制
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
                 .layer(middleware::from_fn(cors_mw));
             let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
-                Ok(l) => l,
+                Ok(l) => {
+                    eprintln!("文件服务已监听 0.0.0.0:{}", port);
+                    l
+                }
                 Err(e) => {
                     eprintln!("文件服务端口 {} 绑定失败: {}", port, e);
                     return;
@@ -399,6 +483,20 @@ fn open_notes_dir(dir: String) {
     {
         let _ = dir;
     }
+}
+
+/// 用系统默认浏览器打开笔记里的外部链接（仅允许 http/https）
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("只允许打开 http/https 链接".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 扫描笔记目录，返回全部笔记（含回收站里的软删除项）
@@ -468,8 +566,8 @@ fn purge_trash(app: tauri::AppHandle) -> u32 {
             {
                 continue;
             }
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                let v: serde_json::Value = match serde_json::from_str(&text) {
+            if let Ok(bytes) = std::fs::read(&p) {
+                let v: serde_json::Value = match serde_json::from_slice(&bytes) {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
@@ -481,7 +579,7 @@ fn purge_trash(app: tauri::AppHandle) -> u32 {
                         .to_string();
                     let _ = std::fs::remove_file(&p);
                     if !id.is_empty() {
-                        let _ = std::fs::remove_file(dir.join(format!("{}.ink", id)));
+                        remove_note_companions(&dir, &id, Some(&bytes));
                         add_tomb(&dir, &id);
                     }
                     n += 1;
@@ -574,7 +672,108 @@ async fn open_firewall() -> bool {
     }
 }
 
+/// 本地自检：不启动 GUI，直接验证 8787 文件服务的媒体写入、版本守卫与配套清理。
+/// 仅使用系统临时目录，不触碰用户笔记数据，也不发任何外网请求。
+fn run_self_test() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn req(port: u16, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect selftest server");
+        let head = format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            method, path, body.len()
+        );
+        s.write_all(head.as_bytes()).expect("write head");
+        s.write_all(body).expect("write body");
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).expect("read resp");
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("http header") + 4;
+        let code: u16 = String::from_utf8_lossy(&buf[..end])
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("parse code");
+        (code, buf[end..].to_vec())
+    }
+
+    let port = 18787u16;
+    let dir = std::env::temp_dir().join("harmonynote-selftest");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create selftest dir");
+
+    let (_rx, _jh) = start_file_server(dir.clone(), port);
+    for _ in 0..40 {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.write_all(b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut b = Vec::new();
+            let _ = s.read_to_end(&mut b);
+            if String::from_utf8_lossy(&b).contains("harmonynote") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let id = "selftest-media-0001";
+    let jpg: Vec<u8> = b"\xff\xd8\xff".iter().copied().chain(vec![0x5a; 3 * 1024 * 1024]).collect();
+    let note = serde_json::json!({
+        "id": id, "type": 2, "title": "自检图片", "content": "", "caption": "",
+        "mediaPath": format!("{}.jpg", id), "mediaMime": "image/jpeg",
+        "version": 2, "deleted": false, "updatedAt": 1, "deviceId": "selftest", "history": []
+    });
+    let note_bytes = note.to_string().into_bytes();
+
+    let mut ok = true;
+    let (c, _) = req(port, "PUT", &format!("/api/files/{}.jpg", id), &jpg);
+    println!("PUT 3MB jpg -> {}", c);
+    ok &= c == 204;
+    let (c, _) = req(port, "PUT", &format!("/api/files/{}.json", id), &note_bytes);
+    println!("PUT json -> {}", c);
+    ok &= c == 204;
+    let (c, body) = req(port, "GET", &format!("/api/files/{}.jpg", id), &[]);
+    println!("GET jpg -> {} size={} match={}", c, body.len(), body.len() == jpg.len());
+    ok &= c == 200 && body.len() == jpg.len();
+    let (c, body) = req(port, "GET", "/api/notes", &[]);
+    let listed = String::from_utf8_lossy(&body);
+    let has_media = listed.contains(&format!("{}.jpg", id));
+    println!("GET /api/notes -> {} listedMedia={}", c, has_media);
+    ok &= c == 200 && has_media;
+    let mut stale = note.clone();
+    stale["version"] = serde_json::json!(1);
+    let (c, _) = req(port, "PUT", &format!("/api/files/{}.json", id), stale.to_string().as_bytes());
+    println!("PUT stale version guard -> {}", c);
+    ok &= c == 409;
+    let (c, _) = req(port, "DELETE", &format!("/api/files/{}.json", id), &[]);
+    println!("DELETE json -> {}", c);
+    ok &= c == 204;
+    let (c, _) = req(port, "GET", &format!("/api/files/{}.jpg", id), &[]);
+    println!("GET companion jpg (expect 404) -> {}", c);
+    ok &= c == 404;
+    let (c, body) = req(port, "GET", "/api/tombstones", &[]);
+    let tomb = String::from_utf8_lossy(&body).contains(id);
+    println!("GET /api/tombstones -> {} hasId={}", c, tomb);
+    ok &= c == 200 && tomb;
+
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("SELF TEST {}", if ok { "PASSED" } else { "FAILED" });
+    std::process::exit(if ok { 0 } else { 1 });
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--self-test") {
+        run_self_test();
+    }
+    if std::env::args().any(|a| a == "--hwcloud-probe") {
+        hwcloud::probe_endpoint();
+        std::process::exit(0);
+    }
+    if std::env::args().any(|a| a == "--browser-login-probe") {
+        browser_login::probe_browser_channel();
+        std::process::exit(0);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -587,7 +786,9 @@ fn main() {
                 .join("notes");
             std::fs::create_dir_all(&dir).ok();
 
+            eprintln!("setup: starting file server in {:?}", dir);
             let (_rx, _jh) = start_file_server(dir.clone(), PORT);
+            eprintln!("setup: file server thread spawned");
 
             // 关键：ServiceDaemon 一旦 drop 就会注销服务，mDNS 广播随之消失。
             // 之前用局部变量接住，函数返回即被释放，所以手机永远发现不到电脑。
@@ -610,11 +811,18 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             notes_dir,
             open_notes_dir,
+            open_external_url,
             list_notes,
             server_info,
             purge_trash,
             firewall_status,
-            open_firewall
+            open_firewall,
+            cred::save_credential,
+            cred::load_credential,
+            cred::has_credential,
+            cred::clear_credential,
+            cred::open_huawei_login,
+            hwcloud::sync_huawei_notes
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -19,3 +19,11 @@ Thumbs.db
 # 日志与临时文件
 *.log
 *.tmp
+
+# 敏感数据：登录凭据、Cookie、华为云导出内容，一律不得进入版本库
+cred.bin
+*cookie*.txt
+*_token*.txt
+hwcloud-export/
+_hwcloud_probe/
+
